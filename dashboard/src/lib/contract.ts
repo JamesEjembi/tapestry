@@ -1,0 +1,124 @@
+import {
+  Address,
+  Contract,
+  Keypair,
+  Networks,
+  TransactionBuilder,
+  nativeToScVal,
+  scValToNative,
+} from '@stellar/stellar-sdk';
+import { rpc } from '@stellar/stellar-sdk';
+import { RPC_URL } from '../config';
+
+const server = new rpc.Server(RPC_URL);
+
+async function getAccount(sourceSecret: string) {
+  const kp = Keypair.fromSecret(sourceSecret);
+  for (let i = 0; i < 8; i++) {
+    try {
+      return { kp, account: await server.getAccount(kp.publicKey()) };
+    } catch {
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+  throw new Error(
+    `Account ${kp.publicKey()} is not visible on the testnet RPC (fund it with the friendbot and retry).`
+  );
+}
+
+interface InvokeOptions {
+  contractId: string;
+  method: string;
+  args: Array<{ type: string; value: unknown }>;
+  signerSecret: string;
+}
+
+export async function invokeContract({ contractId, method, args, signerSecret }: InvokeOptions) {
+  const { kp } = await getAccount(signerSecret);
+  const contract = new Contract(contractId);
+  const scArgs = args.map((a) =>
+    a.type === 'address'
+      ? new Address(a.value as string).toScVal()
+      : nativeToScVal(a.value, { type: a.type as any })
+  );
+  const source = await server.getAccount(kp.publicKey());
+  const tx = new TransactionBuilder(source, {
+    fee: '100000',
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(contract.call(method, ...scArgs))
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation error: ${sim.error}`);
+  }
+
+  let prepared = tx;
+  if (sim.result?.auth?.length) {
+    prepared = await server.prepareTransaction(tx);
+  }
+  prepared.sign(kp);
+
+  const send = await server.sendTransaction(prepared as any);
+  if (send.status !== 'PENDING') {
+    throw new Error(`Send failed: ${JSON.stringify(send)}`);
+  }
+  let result = await server.getTransaction(send.hash);
+  for (let i = 0; i < 12 && result.status === 'NOT_FOUND'; i++) {
+    await new Promise((r) => setTimeout(r, 3000));
+    result = await server.getTransaction(send.hash);
+  }
+  if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+    return { hash: result.txHash, events: result.events ?? [] };
+  }
+  throw new Error(
+    `Transaction ${send.hash} ${result.status}: ${JSON.stringify(
+      (result as any).resultXdr?.toXDR?.().toString?.('base64') ?? ''
+    )}`
+  );
+}
+
+// Read-only view (no signing needed beyond a fee account for simulation)
+export async function readContract<T = unknown>(
+  contractId: string,
+  method: string,
+  args: Array<{ type: string; value: unknown }>,
+  readerSecret: string
+): Promise<T> {
+  const scArgs = args.map((a) =>
+    a.type === 'address'
+      ? new Address(a.value as string).toScVal()
+      : nativeToScVal(a.value, { type: a.type as any })
+  );
+  const contract = new Contract(contractId);
+  const { kp } = await getAccount(readerSecret);
+  const source = await server.getAccount(kp.publicKey());
+  const tx = new TransactionBuilder(source, {
+    fee: '100000',
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(contract.call(method, ...scArgs))
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx as any);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(`Simulation error: ${sim.error}`);
+  }
+  return (sim.result?.retval ? scValToNative(sim.result.retval) : null) as T;
+}
+
+export function eventToHuman(ev: any) {
+  try {
+    const topics = ev.topic.map((t: any) => {
+      const v = scValToNative(t);
+      return typeof v === 'string' ? `"${v}"` : JSON.stringify(v);
+    });
+    const data = ev.data ? JSON.stringify(scValToNative(ev.data)) : 'null';
+    return `topics=[${topics.join(', ')}] data=${data}`;
+  } catch {
+    return JSON.stringify(ev);
+  }
+}
