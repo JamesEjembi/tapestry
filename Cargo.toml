@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "contracts/token",
+    "contracts/points-issuance",
+    "contracts/settlement",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+rust-version = "1.81"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+lto = true
+codegen-units = 1
