@@ -1,0 +1,5 @@
+/target
+dashboard/node_modules/
+dashboard/dist/
+dashboard/.env.local
+dashboard/*.tsbuildinfo
